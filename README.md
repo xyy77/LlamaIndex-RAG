@@ -33,7 +33,7 @@ pinned: false
 | 前端界面       | Streamlit                           | 快速构建交互式聊天界面            |
 | RAG 核心框架   | LlamaIndex                          | 文档加载、分块、索引、检索、对话引擎 |
 | 大模型         | 通义千问 (qwen-max)、OpenRouter (Mistral Small 3, Llama 3.1 8B, Qwen3.6 Plus) | 文本生成、路由选择 |
-| 向量嵌入       | DashScope text-embedding-v2         | 生成文本向量                      |
+| 向量嵌入       | DashScope text-embedding-v3         | 生成文本向量                      |
 | PDF/TXT 解析   | SimpleDirectoryReader               | 加载 PDF/TXT 文档                 |
 | 索引类型       | VectorStoreIndex + SummaryIndex     | 向量检索 + 文档摘要检索           |
 | 检索路由       | RouterRetriever + LLMSingleSelector | 智能选择检索工具                  |

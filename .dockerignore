@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+.git/
+.claude/
+.agents/
+eval/
+datasets/
+Files/
+.env.example
+*.pyc
+.streamlit/

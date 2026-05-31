@@ -6,6 +6,7 @@ from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.chat_engine import ContextChatEngine
 from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.node_parser import SentenceSplitter, SemanticSplitterNodeParser
+from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.retrievers import BaseRetriever, QueryFusionRetriever
 from llama_index.core.retrievers.fusion_retriever import FUSION_MODES
 from llama_index.embeddings.dashscope import DashScopeEmbedding
@@ -19,6 +20,43 @@ load_dotenv()
 
 # 确保 DashScope SDK 能正确读取 API Key
 dashscope.api_key = os.getenv("DASHSCOPE_API_KEY")
+
+
+class DashScopeMultiModalEmbedding(BaseEmbedding):
+    """使用 DashScope 多模态嵌入 API (multimodal-embedding-v1)。"""
+
+    _api_key: str
+
+    def __init__(self, model_name="multimodal-embedding-v1", api_key=None, embed_batch_size=10, **kwargs):
+        super().__init__(model_name=model_name, embed_batch_size=embed_batch_size, **kwargs)
+        self._api_key = api_key or os.getenv("DASHSCOPE_API_KEY")
+
+    @classmethod
+    def class_name(cls):
+        return "DashScopeMultiModalEmbedding"
+
+    def _get_text_embedding(self, text: str):
+        resp = dashscope.MultiModalEmbedding.call(
+            model=self.model_name,
+            input=[{"text": text}],
+            api_key=self._api_key,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"MultiModalEmbedding failed: {resp.code} {resp.message}")
+        return resp.output["embeddings"][0]["embedding"]
+
+    async def _aget_text_embedding(self, text: str):
+        return self._get_text_embedding(text)
+
+    def _get_query_embedding(self, query: str):
+        return self._get_text_embedding(query)
+
+    async def _aget_query_embedding(self, query: str):
+        return self._get_text_embedding(query)
+
+    def _get_text_embeddings(self, texts: list):
+        # 逐个调用（多模态嵌入 API 批量支持的文本数有限）
+        return [self._get_text_embedding(t) for t in texts]
 
 ALL_MODELS = {
     # 阿里云 DashScope 模型
@@ -141,6 +179,7 @@ def get_chat_engine(selected_model,
                     top_n=5,
                     m_size=40960,
                     enable_reranker=True,
+                    enable_adaptive=True,
                     enable_semantic_splitter=False,
                     custom_splitter=None,
                     chk_size=1024,
@@ -150,8 +189,9 @@ def get_chat_engine(selected_model,
     llm = get_llm(selected_model)
 
     embed_model = DashScopeEmbedding(
-        model_name="text-embedding-v2",
-        api_key=os.getenv("DASHSCOPE_API_KEY")
+        model_name="text-embedding-v4",
+        api_key=os.getenv("DASHSCOPE_API_KEY"),
+        embed_batch_size=10,
     )
     Settings.llm = llm
     Settings.embed_model = embed_model
@@ -194,21 +234,38 @@ def get_chat_engine(selected_model,
     # 阿里云 rerank 重排模型
     reranker = None
     if enable_reranker:
-        reranker = DashScopeRerank(model="gte-rerank", top_n=top_n, api_key=os.getenv("DASHSCOPE_API_KEY"))
+        reranker = DashScopeRerank(model="gte-rerank-v2", top_n=top_n, api_key=os.getenv("DASHSCOPE_API_KEY"))
 
     # 收集所有文档中的法律名称，用于查询路由
     available_laws = list({n.metadata.get("law_name", "") for n in nodes if n.metadata.get("law_name")})
 
-    # AdaptiveRetriever：查询时动态调整 top_k + 路由 + 内置 rerank
-    adaptive_retriever = AdaptiveRetriever(
-        fusion_retriever=fusion_retriever,
-        reranker=reranker,
-        top_n=top_n,
-        available_laws=available_laws,
-    )
+    if enable_adaptive:
+        # AdaptiveRetriever：查询时动态调整 top_k + 路由 + 内置 rerank
+        retriever = AdaptiveRetriever(
+            fusion_retriever=fusion_retriever,
+            reranker=reranker,
+            top_n=top_n,
+            available_laws=available_laws,
+        )
+    else:
+        # 固定检索（不启用动态 top_k / 路由），用于对照实验
+        class _FixedFusionRetriever(BaseRetriever):
+            def __init__(self, fusion_ret, reranker, top_n):
+                super().__init__()
+                self._f = fusion_ret
+                self._r = reranker
+                self._n = top_n
+
+            def _retrieve(self, query, **kwargs):
+                nodes = self._f._retrieve(query)
+                if self._r:
+                    nodes = self._r.postprocess_nodes(nodes, query)
+                return nodes[:self._n]
+
+        retriever = _FixedFusionRetriever(fusion_retriever, reranker, top_n)
 
     chat_engine = ContextChatEngine.from_defaults(
-        retriever=adaptive_retriever,
+        retriever=retriever,
         memory=memory,
         system_prompt=(
             "你是一个专业的法律条文助手，专注于回答基于《民法典》《劳动合同法》等中国法律的问题。"

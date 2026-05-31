@@ -8,3 +8,9 @@ llama-index-readers-file>=0.2.0
 pymupdf
 python-dotenv
 pandas
+jieba
+fastapi>=0.100.0
+uvicorn>=0.23.0
+httpx>=0.24.0
+requests>=2.31.0
+dashscope>=1.17.0

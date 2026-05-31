@@ -1,17 +1,25 @@
 import streamlit as st
 import os
-from llama_index.core import SimpleDirectoryReader
+import json
 from dotenv import load_dotenv
 import tempfile
 import shutil
 import re
+import requests
 
 load_dotenv()
 
 import jieba
 
-from utils import get_chat_engine, ALL_MODELS
-from legal_chunker import LegalArticleSplitter
+# ── API 模式配置 ──
+# 设置 API_BASE_URL 后，前端通过 HTTP 调用 FastAPI 后端（前后端分离模式）
+# 设为空字符串则回退到直接调用 utils 的本地模式（兼容旧版）
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
+_USE_API = bool(API_BASE_URL)
+
+if not _USE_API:
+    from utils import get_chat_engine, ALL_MODELS
+    from legal_chunker import LegalArticleSplitter
 
 LEGAL_DISCLAIMER = (
     ":warning: **免责声明**：本工具生成的回答基于公开法律条文，"
@@ -260,8 +268,30 @@ def main():
     # ── Sidebar ──
     with st.sidebar:
         # 模型选择
-        model_options = list(ALL_MODELS.keys())
-        selected_model = st.selectbox("选择生成模型", model_options, index=0)
+        _MODEL_OPTIONS = ["Qwen Max", "Mistral Small 3", "Llama 3.1 8B", "Qwen3.6 Plus"]
+        selected_model = st.selectbox("选择生成模型", _MODEL_OPTIONS, index=0)
+
+        # 引擎模式
+        engine_mode = st.radio(
+            "引擎模式",
+            options=["rag", "agent"],
+            format_func=lambda x: "RAG 管线" if x == "rag" else "ReACT Agent",
+            horizontal=True,
+            help=("RAG 管线：检索→生成 固定流程\n"
+                  "ReACT Agent：自主决策检索策略（多次检索/对比/精确查询）"),
+        )
+
+        st.divider()
+
+        # ── 运行模式指示 ──
+        if _USE_API:
+            try:
+                resp = requests.get(f"{API_BASE_URL}/api/health", timeout=2)
+                st.caption(":green_circle: API 模式 — 前后端分离")
+            except requests.RequestException:
+                st.caption(":red_circle: API 不可用 — 请启动后端 `uvicorn api:app --port 8000`")
+        else:
+            st.caption(":large_blue_circle: 本地模式 — 单体应用")
 
         st.divider()
 
@@ -274,10 +304,6 @@ def main():
             label_visibility="collapsed",
         )
 
-        # 从文件名推断法律名称
-        def infer_law_name(filename: str) -> str:
-            return os.path.splitext(filename)[0]
-
         # 文档加载与索引构建
         if uploaded_files:
             current_fp = tuple(f.name + str(f.size) for f in uploaded_files)
@@ -286,57 +312,89 @@ def main():
                 st.session_state.chat_engine = None
 
                 try:
-                    if not os.getenv("DASHSCOPE_API_KEY"):
-                        st.error("请在 .env 文件中设置 DASHSCOPE_API_KEY")
-                        st.stop()
-                    if not os.getenv("OPENROUTER_API_KEY"):
-                        st.error("请在 .env 文件中设置 OPENROUTER_API_KEY")
-                        st.stop()
+                    if _USE_API:
+                        # ── API 模式：上传文件到后端 ──
+                        with st.spinner("正在上传文档到后端..."):
+                            files_payload = [
+                                ("files", (uf.name, uf.getvalue(), uf.type))
+                                for uf in uploaded_files
+                            ]
+                            resp = requests.post(
+                                f"{API_BASE_URL}/api/upload",
+                                files=files_payload,
+                                data={"model": selected_model},
+                                timeout=120,
+                            )
+                            if resp.status_code != 200:
+                                st.error(f"API 上传失败: {resp.text}")
+                                st.stop()
+                            result = resp.json()
+                            st.session_state.docs_loaded = True
+                            st.session_state._api_article_count = result.get("article_count", 0)
+                            st.session_state._api_law_names = result.get("law_names", [])
+                            st.session_state._api_file_count = result.get("file_count", 0)
+                    else:
+                        # ── 本地模式：直接构建索引 ──
+                        if not os.getenv("DASHSCOPE_API_KEY"):
+                            st.error("请在 .env 文件中设置 DASHSCOPE_API_KEY")
+                            st.stop()
+                        if not os.getenv("OPENROUTER_API_KEY"):
+                            st.error("请在 .env 文件中设置 OPENROUTER_API_KEY")
+                            st.stop()
 
-                    if st.session_state.temp_dir:
-                        shutil.rmtree(st.session_state.temp_dir)
+                        if st.session_state.temp_dir:
+                            shutil.rmtree(st.session_state.temp_dir)
 
-                    st.session_state.temp_dir = tempfile.mkdtemp()
-                    all_documents = []
+                        st.session_state.temp_dir = tempfile.mkdtemp()
+                        all_documents = []
 
-                    with st.spinner("正在解析文档..."):
-                        for uf in uploaded_files:
-                            file_path = os.path.join(st.session_state.temp_dir, uf.name)
-                            with open(file_path, "wb") as f:
-                                f.write(uf.getbuffer())
-                            docs = SimpleDirectoryReader(
-                                input_files=[file_path]
-                            ).load_data()
-                            law_name = infer_law_name(uf.name)
-                            for d in docs:
-                                d.metadata["law_name"] = law_name
-                            all_documents.extend(docs)
+                        with st.spinner("正在解析文档..."):
+                            for uf in uploaded_files:
+                                file_path = os.path.join(st.session_state.temp_dir, uf.name)
+                                with open(file_path, "wb") as f:
+                                    f.write(uf.getbuffer())
+                                from llama_index.core import SimpleDirectoryReader
+                                docs = SimpleDirectoryReader(
+                                    input_files=[file_path]
+                                ).load_data()
+                                law_name = os.path.splitext(uf.name)[0]
+                                for d in docs:
+                                    d.metadata["law_name"] = law_name
+                                all_documents.extend(docs)
 
-                    st.session_state.docs_loaded = True
-                    st.session_state.documents = all_documents
+                        st.session_state.docs_loaded = True
+                        st.session_state.documents = all_documents
 
                 except Exception as e:
                     st.error(f"加载失败：{str(e)}")
 
             # 显示已加载文档卡片
             if st.session_state.docs_loaded:
-                docs = st.session_state.documents
-                is_legal = any(ARTICLE_PATTERN.search(d.text) for d in docs)
-                strategy = "条款级切分" if is_legal else "段落级切分"
-                article_count = len(ARTICLE_PATTERN.findall(
-                    "\n".join(d.text for d in docs)
-                ))
-                law_names = {d.metadata.get("law_name", "") for d in docs}
-                law_label = "、".join(law_names) if law_names else uploaded_files[0].name
+                if _USE_API:
+                    article_count = st.session_state.get("_api_article_count", 0)
+                    law_names = st.session_state.get("_api_law_names", [])
+                    file_count = st.session_state.get("_api_file_count", 0)
+                    law_label = "、".join(law_names) if law_names else ""
+                    strategy = "条款级切分（API 后端判定）"
+                else:
+                    docs = st.session_state.documents
+                    article_count = len(ARTICLE_PATTERN.findall(
+                        "\n".join(d.text for d in docs)
+                    ))
+                    law_names = {d.metadata.get("law_name", "") for d in docs}
+                    law_label = "、".join(law_names) if law_names else uploaded_files[0].name
+                    is_legal = any(ARTICLE_PATTERN.search(d.text) for d in docs)
+                    strategy = "条款级切分" if is_legal else "段落级切分"
+                    file_count = len(uploaded_files)
                 st.markdown(f"""
                 <div class="doc-card">
                     <div class="name">{law_label}</div>
-                    <div class="meta">检测到 {article_count} 个条款 · {strategy} · {len(uploaded_files)} 个文件</div>
+                    <div class="meta">检测到 {article_count} 个条款 · {strategy} · {file_count} 个文件</div>
                 </div>
                 """, unsafe_allow_html=True)
 
-            # 构建索引
-            if st.session_state.docs_loaded and st.session_state.chat_engine is None:
+            # 构建索引（仅本地模式需要，API 模式已在上传时构建）
+            if not _USE_API and st.session_state.docs_loaded and st.session_state.chat_engine is None:
                 with st.spinner("正在构建法律索引..."):
                     docs = st.session_state.documents
                     is_legal = any(ARTICLE_PATTERN.search(d.text) for d in docs)
@@ -368,6 +426,11 @@ def main():
         if st.button("清空对话", use_container_width=True):
             st.session_state.messages = []
             st.session_state.docs_loaded = False
+            if _USE_API:
+                try:
+                    requests.post(f"{API_BASE_URL}/api/reset", json={"session_id": "default"}, timeout=5)
+                except Exception:
+                    pass
             if st.session_state.temp_dir:
                 shutil.rmtree(st.session_state.temp_dir)
                 st.session_state.temp_dir = None
@@ -410,7 +473,9 @@ def main():
 
     # ── 智能示例建议（仅当文档已加载且无活跃提问时展示）──
     if st.session_state.docs_loaded and prompt is None:
-        suggestions = generate_suggestions(st.session_state.documents)
+        suggestions = []
+        if not _USE_API and hasattr(st.session_state, "documents"):
+            suggestions = generate_suggestions(st.session_state.documents)
         if suggestions:
             st.caption("试试这些问题：")
             cols = st.columns(min(len(suggestions), 5))
@@ -437,32 +502,76 @@ def main():
                 try:
                     message_placeholder = st.empty()
                     full_response = ""
+                    sources = []
 
-                    stream_response = st.session_state.chat_engine.stream_chat(prompt)
-
-                    for token in stream_response.response_gen:
-                        full_response += token
-                        message_placeholder.markdown(full_response + "▌")
-
-                    message_placeholder.markdown(full_response)
-
-                    # 参考条款原文（HTML 卡片替代 expander）
-                    if hasattr(stream_response, "source_nodes") and stream_response.source_nodes:
-                        with st.expander("参考条款原文"):
-                            for node in stream_response.source_nodes:
-                                article = node.metadata.get("article", "")
-                                law = node.metadata.get("law_name", "")
-                                label = f"{law} {article}" if law else (article or "来源")
+                    if _USE_API:
+                        # ── API 模式：SSE 流式调用 ──
+                        resp = requests.post(
+                            f"{API_BASE_URL}/api/chat",
+                            json={"message": prompt, "model": selected_model,
+                                  "engine_mode": engine_mode},
+                            stream=True,
+                            timeout=120,
+                        )
+                        for line in resp.iter_lines(decode_unicode=True):
+                            if not line or not line.startswith("data: "):
+                                continue
+                            data = line[6:]  # 去掉 "data: " 前缀
+                            if data == "[DONE]":
+                                break
+                            if data.startswith("[SOURCES]"):
                                 try:
-                                    text = node.get_content()
-                                except Exception:
-                                    text = str(node)
-                                st.markdown(f"""
-                                <div class="article-cite">
-                                    <div class="label">{label}</div>
-                                    <div class="text">{text[:500]}</div>
-                                </div>
-                                """, unsafe_allow_html=True)
+                                    sources = json.loads(data[9:])
+                                except json.JSONDecodeError:
+                                    pass
+                                continue
+                            if data.startswith("[ERROR]"):
+                                st.error(data[7:])
+                                break
+                            full_response += data
+                            message_placeholder.markdown(full_response + "▌")
+
+                        message_placeholder.markdown(full_response)
+
+                        # 参考条款原文（来自 API 返回的 sources）
+                        if sources:
+                            with st.expander("参考条款原文"):
+                                for src in sources:
+                                    label = f"{src.get('law_name', '')} {src.get('article', '')}"
+                                    if not label.strip():
+                                        label = "来源"
+                                    st.markdown(f"""
+                                    <div class="article-cite">
+                                        <div class="label">{label}</div>
+                                        <div class="text">{src.get('text', '')[:500]}</div>
+                                    </div>
+                                    """, unsafe_allow_html=True)
+                    else:
+                        # ── 本地模式 ──
+                        stream_response = st.session_state.chat_engine.stream_chat(prompt)
+
+                        for token in stream_response.response_gen:
+                            full_response += token
+                            message_placeholder.markdown(full_response + "▌")
+
+                        message_placeholder.markdown(full_response)
+
+                        if hasattr(stream_response, "source_nodes") and stream_response.source_nodes:
+                            with st.expander("参考条款原文"):
+                                for node in stream_response.source_nodes:
+                                    article = node.metadata.get("article", "")
+                                    law = node.metadata.get("law_name", "")
+                                    label = f"{law} {article}" if law else (article or "来源")
+                                    try:
+                                        text = node.get_content()
+                                    except Exception:
+                                        text = str(node)
+                                    st.markdown(f"""
+                                    <div class="article-cite">
+                                        <div class="label">{label}</div>
+                                        <div class="text">{text[:500]}</div>
+                                    </div>
+                                    """, unsafe_allow_html=True)
 
                     # 免责声明
                     st.markdown(
