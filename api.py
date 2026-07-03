@@ -36,7 +36,7 @@ ARTICLE_PATTERN = re.compile(r'第[零〇一二三四五六七八九十百千万
 # ── 会话管理 ──
 _sessions: dict[str, dict] = {}
 
-_MODEL_OPTIONS = ["Qwen Max", "Mistral Small 3", "Llama 3.1 8B", "Qwen3.6 Plus"]
+_MODEL_OPTIONS = ["Qwen Max", "Mistral Small 3", "Llama 3.1 8B", "Qwen3.6 Plus", "DeepSeek V3"]
 
 
 def _infer_law_name(filename: str) -> str:
@@ -49,6 +49,7 @@ class ChatRequest(BaseModel):
     session_id: str = "default"
     model: str = "Qwen Max"
     engine_mode: str = "rag"  # "rag" | "agent"
+    persona: str = "general_public"  # "legal_pro" | "law_student" | "general_public"
 
 
 class ChatResponse(BaseModel):
@@ -78,7 +79,8 @@ def _check_api_keys():
 
 
 def _build_engine_for_session(session_id: str, files: list[UploadFile],
-                                model: str = "Qwen Max"):
+                                model: str = "Qwen Max",
+                                persona: str = "general_public"):
     """解析上传文件并在会话中构建 RAG 引擎和 Agent。"""
     _check_api_keys()
 
@@ -110,6 +112,7 @@ def _build_engine_for_session(session_id: str, files: list[UploadFile],
         m_size=480000,
         enable_semantic_splitter=False,
         custom_splitter=splitter,
+        persona=persona,
         verbose=False,
     )
 
@@ -128,11 +131,15 @@ def _build_engine_for_session(session_id: str, files: list[UploadFile],
     agent = create_law_agent(
         agent_retriever, agent_nodes, llm,
         reranker=_reranker,
+        persona=persona,
         verbose=False,
     )
 
     law_names = list({d.metadata.get("law_name", "") for d in all_documents})
     article_count = len(ARTICLE_PATTERN.findall("\n".join(d.text for d in all_documents)))
+
+    # 生成知识库摘要
+    summary = _generate_doc_summary(all_documents, llm)
 
     _sessions[session_id] = {
         "engine": engine,
@@ -141,6 +148,7 @@ def _build_engine_for_session(session_id: str, files: list[UploadFile],
         "documents": all_documents,
         "law_names": law_names,
         "article_count": article_count,
+        "summary": summary,
     }
 
     return {
@@ -148,6 +156,7 @@ def _build_engine_for_session(session_id: str, files: list[UploadFile],
         "article_count": article_count,
         "law_names": law_names,
         "file_count": len(files),
+        "summary": summary,
     }
 
 
@@ -164,6 +173,43 @@ def _format_sources(source_nodes) -> list[dict]:
             "text": text[:500],
         })
     return sources
+
+
+def _generate_doc_summary(documents: list, llm) -> str:
+    """生成知识库摘要：描述文档覆盖范围和适用场景。"""
+    import re as _re
+    _ARTICLE_RE = _re.compile(r'第[零〇一二三四五六七八九十百千万0-9]+条')
+
+    law_stats = {}
+    for d in documents:
+        law = d.metadata.get("law_name", "未知法律")
+        if law not in law_stats:
+            law_stats[law] = {"article_count": 0, "sample_articles": []}
+        articles = _ARTICLE_RE.findall(d.text)
+        law_stats[law]["article_count"] += len(articles)
+        if len(law_stats[law]["sample_articles"]) < 3 and articles:
+            law_stats[law]["sample_articles"].append(articles[0])
+
+    stat_lines = []
+    for law, stats in law_stats.items():
+        samples = "、".join(stats["sample_articles"][:3]) if stats["sample_articles"] else ""
+        stat_lines.append(f"- 《{law}》：共 {stats['article_count']} 条，涵盖 {samples} 等条款")
+
+    if not stat_lines:
+        return "未检测到法律条款信息。"
+
+    prompt = (
+        "你是一个文档分析助手。根据以下法律文档的条款统计，用 3~5 句简洁描述"
+        "这个知识库的整体覆盖范围和适用场景。不需要复述数据，直接给出概要。\n\n"
+        + "\n".join(stat_lines)
+    )
+    try:
+        resp = llm.complete(prompt)
+        return resp.text.strip()
+    except Exception:
+        return "知识库包含 " + "；".join(
+            f"《{law}》{stats['article_count']} 条" for law, stats in law_stats.items()
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -184,6 +230,7 @@ async def health():
 @app.post("/api/upload")
 async def upload(files: list[UploadFile] = File(...),
                  model: str = "Qwen Max",
+                 persona: str = "general_public",
                  session_id: str = "default"):
     """上传法律文档并构建检索索引。"""
     if not files:
@@ -197,7 +244,7 @@ async def upload(files: list[UploadFile] = File(...),
         if old.get("temp_dir"):
             shutil.rmtree(old["temp_dir"], ignore_errors=True)
 
-    result = _build_engine_for_session(session_id, files, model)
+    result = _build_engine_for_session(session_id, files, model, persona)
     return result
 
 

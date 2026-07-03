@@ -1,6 +1,7 @@
 import streamlit as st
 import os
 import json
+from datetime import datetime
 from dotenv import load_dotenv
 import tempfile
 import shutil
@@ -56,6 +57,41 @@ LEGAL_SUGGESTIONS = {
 }
 
 ARTICLE_PATTERN = re.compile(r'第[零〇一二三四五六七八九十百千万0-9]+条')
+
+
+def build_report_md(question: str, answer: str, sources: list[dict]) -> str:
+    """将问答结果和引用来源打包为 Markdown 法律分析报告。"""
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    lines = [
+        "# 法律分析报告",
+        f"生成时间：{ts}",
+        "",
+        "## 咨询问题",
+        question,
+        "",
+        "## AI 法律分析",
+        answer,
+        "",
+        "## 引用条款",
+    ]
+    if sources:
+        for i, src in enumerate(sources, 1):
+            law = src.get("law_name", "未知法律")
+            article = src.get("article", "")
+            text = src.get("text", "")
+            label = f"{law} {article}" if article else law
+            lines.append(f"### [{i}] {label}")
+            lines.append(f"> {text}")
+            lines.append("")
+    else:
+        lines.append("（无具体引用条款）")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("*以上内容由 AI 生成，不构成正式法律意见。涉及具体法律事务，请咨询执业律师。*")
+    return "\n".join(lines)
+
 
 # ═══════════════════════════════════════════════════════════════
 # 温暖亲和风 — 深灰蓝 + 琥珀（适合普通公众）
@@ -268,7 +304,7 @@ def main():
     # ── Sidebar ──
     with st.sidebar:
         # 模型选择
-        _MODEL_OPTIONS = ["Qwen Max", "Mistral Small 3", "Llama 3.1 8B", "Qwen3.6 Plus"]
+        _MODEL_OPTIONS = ["Qwen Max", "Mistral Small 3", "Llama 3.1 8B", "Qwen3.6 Plus", "DeepSeek V3"]
         selected_model = st.selectbox("选择生成模型", _MODEL_OPTIONS, index=0)
 
         # 引擎模式
@@ -279,6 +315,18 @@ def main():
             horizontal=True,
             help=("RAG 管线：检索→生成 固定流程\n"
                   "ReACT Agent：自主决策检索策略（多次检索/对比/精确查询）"),
+        )
+
+        # Persona 选择
+        persona = st.selectbox(
+            "回答风格",
+            options=["general_public", "law_student", "legal_pro"],
+            format_func=lambda x: {
+                "general_public": "普通公众 — 通俗易懂",
+                "law_student": "法学生 — 兼顾学习",
+                "legal_pro": "法律专业人士 — 精准术语",
+            }[x],
+            help="调整 AI 的回答风格和专业程度",
         )
 
         st.divider()
@@ -322,7 +370,7 @@ def main():
                             resp = requests.post(
                                 f"{API_BASE_URL}/api/upload",
                                 files=files_payload,
-                                data={"model": selected_model},
+                                data={"model": selected_model, "persona": persona},
                                 timeout=120,
                             )
                             if resp.status_code != 200:
@@ -333,6 +381,7 @@ def main():
                             st.session_state._api_article_count = result.get("article_count", 0)
                             st.session_state._api_law_names = result.get("law_names", [])
                             st.session_state._api_file_count = result.get("file_count", 0)
+                            st.session_state._api_summary = result.get("summary", "")
                     else:
                         # ── 本地模式：直接构建索引 ──
                         if not os.getenv("DASHSCOPE_API_KEY"):
@@ -393,6 +442,15 @@ def main():
                 </div>
                 """, unsafe_allow_html=True)
 
+                # 显示知识库摘要
+                if _USE_API:
+                    summary = st.session_state.get("_api_summary", "")
+                else:
+                    summary = ""
+                if summary:
+                    with st.expander("知识库概览", expanded=False):
+                        st.caption(summary)
+
             # 构建索引（仅本地模式需要，API 模式已在上传时构建）
             if not _USE_API and st.session_state.docs_loaded and st.session_state.chat_engine is None:
                 with st.spinner("正在构建法律索引..."):
@@ -406,6 +464,7 @@ def main():
                         m_size=ALL_MODELS[selected_model]["context_window"] * 0.5,
                         enable_semantic_splitter=False,
                         custom_splitter=splitter,
+                        persona=persona,
                     )
                 st.success("索引构建完成")
 
@@ -509,7 +568,7 @@ def main():
                         resp = requests.post(
                             f"{API_BASE_URL}/api/chat",
                             json={"message": prompt, "model": selected_model,
-                                  "engine_mode": engine_mode},
+                                  "engine_mode": engine_mode, "persona": persona},
                             stream=True,
                             timeout=120,
                         )
@@ -566,6 +625,11 @@ def main():
                                         text = node.get_content()
                                     except Exception:
                                         text = str(node)
+                                    sources.append({
+                                        "law_name": law,
+                                        "article": article,
+                                        "text": text[:500],
+                                    })
                                     st.markdown(f"""
                                     <div class="article-cite">
                                         <div class="label">{label}</div>
@@ -577,6 +641,16 @@ def main():
                     st.markdown(
                         f'<div class="legal-disclaimer">{LEGAL_DISCLAIMER}</div>',
                         unsafe_allow_html=True,
+                    )
+
+                    # 导出报告按钮
+                    report_md = build_report_md(prompt, full_response, sources)
+                    st.download_button(
+                        label="下载法律分析报告",
+                        data=report_md,
+                        file_name=f"法律分析报告_{datetime.now().strftime('%Y%m%d_%H%M')}.md",
+                        mime="text/markdown",
+                        key=f"dl_{len(st.session_state.messages)}",
                     )
 
                     st.session_state.messages.append({"role": "assistant", "content": full_response})

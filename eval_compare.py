@@ -1,9 +1,12 @@
-"""三组检索策略对比评测：A-纯向量基线 / B-混合检索 / C-混合+查询改写
+"""四组检索策略对比评测：A-纯向量 / B-混合检索 / C-混合+改写 / D-条件改写
 
 评估体系包含两套指标：
   - 自研指标：Recall@5 / MRR / Hit Rate（条款号匹配 + 文本重叠 + 滑动窗口）
   - RAGAS 风格指标（基于 RAGAS 论文方法论，LLM-as-Judge 实现）：
     context_recall / context_precision / faithfulness / answer_relevancy
+
+条件式改写（D 组）：先检索→评分→仅在相关性低于阈值时改写重检，
+借鉴 Legal_Assistant 的 Retrieve-Score-Rewrite 循环。
 """
 import os, re, time, json
 from dotenv import load_dotenv
@@ -380,10 +383,60 @@ def build_engine_hybrid_rewrite(docs):
     return build_engine_hybrid(docs)
 
 
+def build_engine_conditional_rewrite(docs):
+    """实验 D：条件式改写（先检索→评分→不够才改写），同 B 的引擎。"""
+    return build_engine_hybrid(docs)
+
+
+# ── 条件式查询改写 ──
+RELEVANCE_THRESHOLD = 0.6
+
+
+def score_retrieval_relevance(llm, query: str, nodes) -> float:
+    """对检索结果快速评分，判断是否需要改写重检。
+
+    优先用 reranker 自带分数（如果有），否则用 LLM 快速判断（<50 token）。
+    """
+    if nodes and hasattr(nodes[0], 'score') and nodes[0].score is not None:
+        top_scores = [n.score for n in nodes[:3] if n.score is not None]
+        if top_scores:
+            return sum(top_scores) / len(top_scores)
+
+    prompt = (
+        "判断以下检索结果是否与问题相关。只输出一个 0~1 的小数（如 0.8）：\n"
+        f"问题：{query}\n"
+        f"检索结果摘要：{nodes[0].get_content()[:300] if nodes else '无'}\n"
+        "相关性分数："
+    )
+    try:
+        resp = llm.complete(prompt)
+        return max(0.0, min(1.0, float(resp.text.strip())))
+    except (ValueError, Exception):
+        return 0.5
+
+
+def conditional_rewrite_query(llm, query: str, engine) -> tuple[str, bool]:
+    """条件式查询改写：先检索→评分→不够才改写。
+
+    返回：(最终查询, 是否发生了改写)
+    """
+    # Step 1: 用原始查询检索
+    nodes = engine._retriever._retrieve(query)
+
+    # Step 2: 评分
+    score = score_retrieval_relevance(llm, query, nodes)
+
+    # Step 3: 仅低分时改写
+    if score < RELEVANCE_THRESHOLD:
+        return rewrite_query(llm, query), True
+
+    return query, False
+
+
 # ── 主流程 ──
 def main():
     print("=" * 70)
-    print("       法智问答 — 三组检索策略对比评测")
+    print("       法智问答 — 四组检索策略对比评测")
     print("=" * 70)
     print(f" 生成模型: {GEN_MODEL}  |  裁判模型: {EVAL_MODEL}")
     print(f" 数据集: {DATASET_PATH}  |  文档: {DOCS_DIR}")
@@ -418,11 +471,14 @@ def main():
     print("  [B] 混合检索 — 就绪")
     engine_c = build_engine_hybrid_rewrite(docs)
     print("  [C] 混合+改写 — 就绪")
+    engine_d = build_engine_conditional_rewrite(docs)
+    print("  [D] 条件式改写 — 就绪")
 
     groups = [
         ("A-纯向量基线", engine_a, False),
         ("B-混合检索", engine_b, False),
         ("C-混合+改写", engine_c, True),
+        ("D-条件改写", engine_d, "conditional"),
     ]
 
     all_results = []  # 每条 query × 每组一行
@@ -445,9 +501,16 @@ def main():
         ref_answer = ex.get("reference_answer", "")
         ref_contexts = ex.get("reference_contexts", [])
 
-        for group_name, engine, do_rewrite in groups:
+        for group_name, engine, rewrite_mode in groups:
             idx += 1
-            effective_query = rewrite_query(gen_llm, query) if do_rewrite else query
+            was_rewritten = False
+            if rewrite_mode == "conditional":
+                effective_query, was_rewritten = conditional_rewrite_query(gen_llm, query, engine)
+            elif rewrite_mode:
+                effective_query = rewrite_query(gen_llm, query)
+                was_rewritten = True
+            else:
+                effective_query = query
             label = f"[{idx}/{total}] {group_name}"
             print(f"{label} Q: {query[:40]}...", end=" ", flush=True)
 
@@ -496,7 +559,7 @@ def main():
                 all_results.append({
                     "Group": group_name,
                     "Query": query,
-                    "RewrittenQuery": effective_query if do_rewrite else "",
+                    "RewrittenQuery": effective_query if was_rewritten else "",
                     "ReferenceAnswer": ref_answer,
                     "GeneratedAnswer": gen_answer[:800],
                     "Recall@5": ret_metrics["Recall@5"],
@@ -532,7 +595,7 @@ def main():
                 group_summaries[group_name]["errors"] += 1
                 all_results.append({
                     "Group": group_name, "Query": query,
-                    "RewrittenQuery": effective_query if do_rewrite else "",
+                    "RewrittenQuery": effective_query if was_rewritten else "",
                     "ReferenceAnswer": ref_answer, "GeneratedAnswer": f"ERROR: {e}",
                     "Recall@5": 0, "MRR": 0, "HitRate@5": 0,
                     "Faithfulness": None, "Relevancy": None,

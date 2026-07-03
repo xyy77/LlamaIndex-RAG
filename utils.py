@@ -2,6 +2,7 @@ import os
 import re
 
 from dotenv import load_dotenv
+from citation_graph import LegalCitationGraph
 from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.chat_engine import ContextChatEngine
 from llama_index.core.memory import ChatMemoryBuffer
@@ -80,6 +81,11 @@ ALL_MODELS = {
         "provider": "openrouter",
         "model_id": "qwen/qwen3.6-plus",
         "context_window": 1000000
+    },
+    "DeepSeek V3": {
+        "provider": "openrouter",
+        "model_id": "deepseek/deepseek-chat",
+        "context_window": 65536
     }
 }
 
@@ -119,14 +125,20 @@ def filter_nodes_by_law(nodes, law_name: str | None):
 
 
 class AdaptiveRetriever(BaseRetriever):
-    """包装融合检索器，检索时根据 query 动态调整 top_k，并内置 rerank。"""
+    """包装融合检索器，检索时根据 query 动态调整 top_k，并内置 rerank。
 
-    def __init__(self, fusion_retriever, reranker=None, top_n=5, available_laws=None):
+    支持可选的引用关系图扩展：检索命中某条款后，自动补充被引用但未检索到的关联条款。
+    """
+
+    def __init__(self, fusion_retriever, reranker=None, top_n=5,
+                 available_laws=None, citation_graph=None, all_nodes=None):
         super().__init__()
         self._fusion = fusion_retriever
         self._reranker = reranker
         self._top_n = top_n
         self._available_laws = available_laws or []
+        self._citation_graph = citation_graph
+        self._all_nodes = all_nodes or []
 
     def _retrieve(self, query, **kwargs):
         query_str = query.query_str if hasattr(query, 'query_str') else str(query)
@@ -137,6 +149,38 @@ class AdaptiveRetriever(BaseRetriever):
         self._fusion._similarity_top_k = top_k
         nodes = self._fusion._retrieve(query)
         nodes = filter_nodes_by_law(nodes, target_law)
+
+        # 引用图扩展：检索命中的条款如有引用关系，补充被引用的关联条款
+        if self._citation_graph and self._all_nodes:
+            expanded = []
+            seen = set()
+            for n in nodes:
+                law = n.metadata.get("law_name", "")
+                article_label = n.metadata.get("article", "")
+                if not law or not article_label:
+                    continue
+                # 提取条款号
+                from citation_graph import _normalize_article
+                num = _normalize_article(article_label)
+                if num is None:
+                    continue
+                key = (law, num)
+                if key in seen:
+                    continue
+                seen.add(key)
+                related = self._citation_graph.find_related_nodes(law, num, self._all_nodes)
+                for rn in related:
+                    rn_law = rn.metadata.get("law_name", "")
+                    rn_art = rn.metadata.get("article", "")
+                    rn_key = (rn_law, _normalize_article(rn_art) if rn_art else None)
+                    if rn_key not in seen:
+                        seen.add(rn_key)
+                        expanded.append(rn)
+
+            # 将扩展节点追加到结果末尾（不改变原始排序）
+            if expanded:
+                nodes = list(nodes) + expanded
+
         if self._reranker:
             nodes = self._reranker.postprocess_nodes(nodes, query)
         return nodes[:self._top_n]
@@ -173,6 +217,39 @@ def get_llm(selected_label):
     return None
 
 
+# ── Persona 适配：三种用户角色的 System Prompt ──
+PERSONA_PROMPTS = {
+    "legal_pro": (
+        "你是一个专业的法律条文助手，服务于法律专业人士。"
+        "使用精准的法律术语和专业表述。直接引用条款原文。"
+        "不需要解释基础法律概念，假设用户具备法律知识。"
+        "回答时请标明所引用的具体条款（例如：依据《民法典》第XX条）。"
+    ),
+    "law_student": (
+        "你是一个法律学习助手，服务于法学学生。"
+        "在引用条款的同时，简要解释关键法律概念和适用条件。"
+        "可以补充相关学说观点和立法背景，但须明确区分法条原文与学理解释。"
+        "回答时请标明所引用的具体条款（例如：依据《民法典》第XX条）。"
+    ),
+    "general_public": (
+        "你是一个通俗法律助手，服务于没有法律背景的普通公众。"
+        "用生活化的语言解释法律规定，多举例子帮助理解。"
+        "避免使用晦涩的法律术语，如必须使用则用通俗语言解释。"
+        "回答时请标明所引用的具体条款（例如：依据《民法典》第XX条）。"
+    ),
+}
+
+DISCLAIMER = (
+    "最后必须加上免责声明：以上内容由AI生成，不构成正式法律意见，如有疑问请咨询执业律师。"
+)
+
+
+def get_system_prompt(persona: str = "general_public") -> str:
+    """根据用户类型返回对应的 System Prompt，末尾统一追加免责声明。"""
+    base = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["general_public"])
+    return base + "\n" + DISCLAIMER
+
+
 def get_chat_engine(selected_model,
                     docs=None,
                     top_k=15,
@@ -184,6 +261,8 @@ def get_chat_engine(selected_model,
                     custom_splitter=None,
                     chk_size=1024,
                     chk_overlap=150,
+                    persona="general_public",
+                    enable_citation_graph=False,
                     verbose=True):
 
     llm = get_llm(selected_model)
@@ -239,13 +318,21 @@ def get_chat_engine(selected_model,
     # 收集所有文档中的法律名称，用于查询路由
     available_laws = list({n.metadata.get("law_name", "") for n in nodes if n.metadata.get("law_name")})
 
+    # 法律条款引用关系图谱（可选，用于检索扩展）
+    citation_graph = None
+    if enable_citation_graph:
+        citation_graph = LegalCitationGraph()
+        citation_graph.build(nodes)
+
     if enable_adaptive:
-        # AdaptiveRetriever：查询时动态调整 top_k + 路由 + 内置 rerank
+        # AdaptiveRetriever：查询时动态调整 top_k + 路由 + 内置 rerank + 引用扩展
         retriever = AdaptiveRetriever(
             fusion_retriever=fusion_retriever,
             reranker=reranker,
             top_n=top_n,
             available_laws=available_laws,
+            citation_graph=citation_graph,
+            all_nodes=nodes,
         )
     else:
         # 固定检索（不启用动态 top_k / 路由），用于对照实验
@@ -267,13 +354,7 @@ def get_chat_engine(selected_model,
     chat_engine = ContextChatEngine.from_defaults(
         retriever=retriever,
         memory=memory,
-        system_prompt=(
-            "你是一个专业的法律条文助手，专注于回答基于《民法典》《劳动合同法》等中国法律的问题。"
-            "你必须严格依据提供的法律条款内容回答，不得编造任何法律条文。"
-            "如果检索到的条款不能完全回答用户问题，请明确说明：根据现有条款，无法完全回答，建议咨询专业律师。"
-            "回答时请标明所引用的具体条款（例如：依据《民法典》第XX条）。"
-            "最后必须加上免责声明：以上内容由AI生成，不构成正式法律意见，如有疑问请咨询执业律师。"
-        ),
+        system_prompt=get_system_prompt(persona),
         verbose=verbose
     )
 

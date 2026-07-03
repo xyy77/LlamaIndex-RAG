@@ -10,8 +10,8 @@ from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.tools import FunctionTool
 from tools import LawToolkit
 
-LAW_AGENT_SYSTEM_PROMPT = (
-    "你是一个专业的法律条文助手，拥有多种检索工具可以查询中国法律条款。\n\n"
+# ── Persona 感知的 Agent System Prompt ──
+_AGENT_WORKFLOW = (
     "工作方式：\n"
     "1. 仔细分析用户问题，确定需要查哪些法律、用什么工具\n"
     "2. 优先使用工具检索相关条款（可能需要多次检索不同法律或角度）\n"
@@ -25,9 +25,34 @@ LAW_AGENT_SYSTEM_PROMPT = (
     "- 最后必须加上免责声明：以上内容由AI生成，不构成正式法律意见，如有疑问请咨询执业律师。"
 )
 
+_AGENT_PERSONA_ROLES = {
+    "legal_pro": (
+        "你是一个专业的法律条文助手，服务于法律专业人士，"
+        "拥有多种检索工具可以查询中国法律条款。"
+        "使用精准的法律术语，直接引用条款原文，不解释基础概念。\n\n"
+    ),
+    "law_student": (
+        "你是一个法律学习助手，服务于法学学生，"
+        "拥有多种检索工具可以查询中国法律条款。"
+        "在引用条款的同时解释关键法律概念，可补充学说背景但须区分法条与学理解释。\n\n"
+    ),
+    "general_public": (
+        "你是一个通俗法律助手，服务于普通公众，"
+        "拥有多种检索工具可以查询中国法律条款。"
+        "用生活化的语言解释法律，多举例子，避免晦涩术语。\n\n"
+    ),
+}
+
+
+def get_agent_system_prompt(persona: str = "general_public") -> str:
+    """根据用户类型返回 Agent 专用的 System Prompt。"""
+    role = _AGENT_PERSONA_ROLES.get(persona, _AGENT_PERSONA_ROLES["general_public"])
+    return role + _AGENT_WORKFLOW
+
 
 def create_law_agent(fusion_retriever, nodes, llm, reranker=None,
-                     memory_token_limit=48000, verbose=True):
+                     memory_token_limit=48000, persona="general_public",
+                     verbose=True):
     """创建法律 Agent，绑定当前会话的检索器和文档。
 
     参数：
@@ -36,6 +61,7 @@ def create_law_agent(fusion_retriever, nodes, llm, reranker=None,
         llm: LLM 实例
         reranker: Reranker 实例（可选）
         memory_token_limit: 对话记忆上限
+        persona: 用户类型 "legal_pro" | "law_student" | "general_public"
         verbose: 是否打印 Agent 思考过程
 
     返回：
@@ -84,7 +110,7 @@ def create_law_agent(fusion_retriever, nodes, llm, reranker=None,
         tools=tools,
         llm=llm,
         memory=memory,
-        system_prompt=LAW_AGENT_SYSTEM_PROMPT,
+        system_prompt=get_agent_system_prompt(persona),
         verbose=verbose,
         max_iterations=8,  # 最多 8 步思考-行动循环
     )
